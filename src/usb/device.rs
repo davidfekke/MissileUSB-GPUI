@@ -1,6 +1,6 @@
 //! The worker owns all reports and all state. No polling tasks can outlive a session.
 use super::{Event, Request};
-use hidapi::{HidDevice, HidResult};
+use hidapi::{HidDevice, HidError, HidResult};
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -382,27 +382,43 @@ mod tests {
     }
 
     #[test]
-    fn io_errors_stop_the_original_session_and_invalidate_the_old_sender() {
-        for fail_write in [false, true] {
-            let (events, rx) = async_channel::unbounded();
-            let (_shutdown, quit) = mpsc::channel();
-            let fake = Fake {
-                events: &rx,
-                sender: RefCell::default(),
-                sent: RefCell::default(),
-                fail_write,
-            };
-            let err = serve(&fake, &events, &quit).unwrap_err();
-            assert!(err.contains(if fail_write { "write" } else { "read" }));
-            assert_eq!(*fake.sent.borrow(), [Move(Left), Stop]);
-            assert!(
-                fake.sender
-                    .into_inner()
-                    .unwrap()
-                    .send(Press(Move(Up)))
-                    .is_err()
-            );
-        }
+    fn read_errors_stop_the_original_session_and_invalidate_the_old_sender() {
+        let (events, rx) = async_channel::unbounded();
+        let (_shutdown, quit) = mpsc::channel();
+        let fake = Fake {
+            events: &rx,
+            sender: RefCell::default(),
+            sent: RefCell::default(),
+            fail_write: false,
+        };
+        let err = serve(&fake, &events, &quit).unwrap_err();
+        assert!(err.contains("read"));
+        assert_eq!(*fake.sent.borrow(), [Move(Left), Stop]);
+        assert!(
+            fake.sender
+                .into_inner()
+                .unwrap()
+                .send(Press(Move(Up)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn write_errors_are_transient_and_do_not_kill_the_session() {
+        let (events, rx) = async_channel::unbounded();
+        let (_shutdown, quit) = mpsc::channel();
+        let fake = Fake {
+            events: &rx,
+            sender: RefCell::default(),
+            sent: RefCell::default(),
+            fail_write: true,
+        };
+        let err = serve(&fake, &events, &quit).unwrap_err();
+        // The write failure is swallowed so the session can retry; the session
+        // later exits from the fake's subsequent read error.
+        assert!(err.contains("read"));
+        // The failed command was attempted, but no stop was forced by the write error.
+        assert_eq!(*fake.sent.borrow(), [Move(Left)]);
     }
 
     #[test]
