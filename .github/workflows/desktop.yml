@@ -1,0 +1,53 @@
+name: Build desktop apps
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
+      - name: Install the project toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustc --version
+      - name: Test
+        run: cargo test --locked
+      - name: Build and bundle macOS
+        if: runner.os == 'macOS'
+        run: |
+          sh macos/bundle.sh
+          mkdir -p dist
+          ditto -c -k --keepParent "target/release/Missile USB.app" dist/missileusb-macos.zip
+      - name: Build and archive Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          mkdir -p dist
+          tar -C target/release -czf "$PWD/dist/missileusb-linux.tar.gz" missileusb
+      - name: Build Windows with the Windows SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path dist -Force
+          Copy-Item target/release/missileusb.exe dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: missileusb-${{ runner.os }}-${{ runner.arch }}
+          path: dist/*
+          if-no-files-found: error

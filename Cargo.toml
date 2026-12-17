@@ -1,0 +1,19 @@
+[package]
+name = "missileusb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+async-channel = "2.5"
+hidapi = { version = "2.6.7", default-features = false, features = ["macos-shared-device", "windows-native", "linux-native-basic-udev"] }
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"
+
