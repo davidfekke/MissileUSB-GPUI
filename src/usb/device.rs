@@ -1,6 +1,6 @@
 //! The worker owns all reports and all state. No polling tasks can outlive a session.
 use super::{Event, Request};
-use hidapi::{HidDevice, HidError, HidResult};
+use hidapi::{HidDevice, HidResult};
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -155,20 +155,11 @@ impl Reports for HidDevice {
 
     fn send(&self, cmd: Command) -> HidResult<()> {
         let report = cmd.report();
-        let sent = self.write(&report)?;
-        // hidapi 2.6.7 windows-native returns Ok(0) for synchronous WriteFile
-        // success. Overlapped completions return the transferred byte count.
-        #[cfg(target_os = "windows")]
-        if sent == 0 {
-            return Ok(());
-        }
-        if sent != report.len() {
-            return Err(HidError::IncompleteSendError {
-                sent,
-                all: report.len(),
-            });
-        }
-        Ok(())
+        // Match the working Swift implementation: IOHIDDeviceSetReport with
+        // kIOHIDReportTypeOutput (control-endpoint Set_Report). hidapi's
+        // write() may route to an interrupt OUT endpoint and can time out on
+        // macOS for this device (IOHIDDeviceSetReport failed: 0xE00002D6).
+        self.send_output_report(&report)
     }
 }
 
@@ -184,13 +175,21 @@ pub(super) fn serve(
     let mut state = State::default();
     let mut buf = [0; REPORT_SIZE + 2];
     let mut needs_stop = false;
-    let mut apply = |(command, caption): Action| -> Result<(), String> {
+    let mut apply = |state: &mut State, (command, caption): Action| -> Result<(), String> {
         if let Some(cmd) = command {
-            needs_stop = true;
-            device
-                .send(cmd)
-                .map_err(|err| format!("USB write failed: {err}"))?;
             needs_stop = cmd != Command::Stop;
+            if let Err(err) = device.send(cmd) {
+                needs_stop = false;
+                // Dream Cheeky launchers occasionally time out on control writes
+                // (IOHIDDeviceSetReport 0xE00002D6 on macOS). Treat as transient:
+                // keep the session alive (matching the Swift app, which logs and
+                // continues) so the user can retry without a reconnect loop.
+                state.activity = Activity::Idle;
+                state.deadline = None;
+                let _ = events.try_send(Event::Status("USB I/O timeout (retry)"));
+                eprintln!("USB write failed (keeping session): {err}");
+                return Ok(());
+            }
         }
         let _ = events.try_send(Event::Status(caption));
         Ok(())
@@ -204,7 +203,7 @@ pub(super) fn serve(
             match commands.try_recv() {
                 Ok(request) => {
                     if let Some(action) = state.request(request, Instant::now()) {
-                        apply(action)?;
+                        apply(&mut state, action)?;
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => break Ok(()),
@@ -219,7 +218,7 @@ pub(super) fn serve(
                 Some(Status::parse(&buf[..n])?)
             };
             if let Some(action) = state.update(status, Instant::now()) {
-                apply(action)?;
+                apply(&mut state, action)?;
             }
         }
     })();
